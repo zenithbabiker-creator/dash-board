@@ -1,0 +1,6 @@
+{
+  "name": "AgriTrack Admin Dashboard",
+  "description": "Arabic-first administrative operations dashboard for AgriTrack employee management, active tracking sessions, historical GPS routes, and reporting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

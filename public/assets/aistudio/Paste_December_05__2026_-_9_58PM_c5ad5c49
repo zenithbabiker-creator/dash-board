@@ -1,0 +1,583 @@
+DASHBOARD_BACKEND_INTEGRATION_CONTRACT_PHASE2.md
+A. Executive Summary
+This document defines the exact, verified HTTP/JSON/CSV contract implemented by the AgriTrack Central Backend after Phase 2 (Dashboard API Completion) for integration with the standalone Admin Dashboard workspace.
+Key verified facts from the current source code:
+Implemented Admin Surface: Admin authentication (login, status, logout), overview KPIs (GET /api/admin/overview), employees CRUD-minus-delete (GET, POST, GET /:employeeId, PATCH /:employeeId), device listing & updates (GET /api/admin/devices, PATCH /api/admin/devices/:deviceId), tracking sessions list & paginated session detail (GET /api/admin/sessions, GET /api/admin/sessions/:sessionId), GPS records listing & export (GET /api/admin/records, GET /api/admin/records/export), and read-only audit logs (GET /api/admin/audit-logs), plus service liveness/readiness health endpoints.
+Authentication: Supports both Bearer opaque token (Authorization: Bearer <token>) and HttpOnly session cookie (agritrack_admin_session=<token>). Tokens are opaque 48-byte URL-safe tokens hashed with SHA-256 (admin_auth_sessions), not JWTs (JWT-shaped 3-segment tokens are explicitly rejected).
+RBAC: Three roles exist in admin_accounts (super_admin, admin, viewer). viewer has read-only access to all admin GET endpoints (including /api/admin/audit-logs and /api/admin/devices) and is blocked (403 FORBIDDEN) from all admin mutation endpoints (POST/PATCH /employees, PATCH /devices/:deviceId).
+Phase 2 Additions & Breaking/Behavioral Updates for Dashboard:
+GET /api/admin/sessions/:sessionId no longer truncates silently at LIMIT 1000; records now contains only the requested page (default page=1, limit=200, max 1000), while recordsCount and total report the true total GPS count in the session.
+totalPages on all paginated endpoints is now 0 when total === 0 (previously Math.max(1, ...) returned 1 for empty results).
+All paginated and export queries now use deterministic tie-breaker ORDER BY clauses and reject from > to with 400 INVALID_REQUEST.
+GET /api/admin/devices and PATCH /api/admin/devices/:deviceId are live, with active-session revocation protection (409 SESSION_CONFLICT if attempting to revoke a device with an 'active' tracking session).
+GET /api/admin/audit-logs is live with multi-criteria filtering, defensive secret/metadata redaction, and read-only enforcement.
+Unimplemented Dashboard Features: There are no HTTP endpoints for creating/managing admin accounts, deleting employees, creating/deleting devices, force-stopping tracking sessions, or fetching a single GPS record by ID.
+B. Endpoint Inventory Table
+All endpoints below are confirmed implemented and mounted in createApp() (src/backend/app.ts).
+Endpoint	Method	Auth	Allowed Roles	Mounted Path	Purpose
+Service metadata	GET	None	Public	/	Service banner & status
+Liveness probe	GET	None	Public	/health/live, /api/health/live	Process-alive check (no DB)
+Readiness probe	GET	None	Public	/health, /api/health, /health/ready, /api/health/ready	Verifies PostgreSQL SELECT 1
+Admin login	POST	None	Public (active admin credentials)	/api/admin/auth/login	Issues opaque token + Set-Cookie
+Admin session status	GET	Optional	Public (returns authenticated: false if unauthenticated)	/api/admin/auth/status	Inspects current admin session
+Admin logout	POST	Optional (CSRF-checked if cookie present)	Public / authenticated admin	/api/admin/auth/logout	Revokes session & clears cookie
+Overview KPIs	GET	Required	super_admin, admin, viewer	/api/admin/overview	Aggregate counts + serverTime
+List employees	GET	Required	super_admin, admin, viewer	/api/admin/employees	Paginated/filtered employee list
+Create employee	POST	Required	super_admin, admin	/api/admin/employees	Creates field employee
+Employee detail	GET	Required	super_admin, admin, viewer	/api/admin/employees/:employeeId	Profile, devices, summary counts
+Update employee	PATCH	Required	super_admin, admin	/api/admin/employees/:employeeId	Updates fields/status/password
+List devices	GET	Required	super_admin, admin, viewer	/api/admin/devices	Paginated/filtered device inventory
+Update device	PATCH	Required	super_admin, admin	/api/admin/devices/:deviceId	Updates status (active/revoked) and/or label
+List sessions	GET	Required	super_admin, admin, viewer	/api/admin/sessions	Paginated/filtered tracking sessions
+Session detail + GPS	GET	Required	super_admin, admin, viewer	/api/admin/sessions/:sessionId	Session metadata + paginated GPS points
+List GPS records	GET	Required	super_admin, admin, viewer	/api/admin/records	Paginated/filtered GPS points
+Export GPS records	GET	Required	super_admin, admin, viewer	/api/admin/records/export	CSV or JSON download (max 10,000)
+List audit logs	GET	Required	super_admin, admin, viewer	/api/admin/audit-logs	Paginated/filtered audit trail
+Note: Express returns 404 { "error": "Unknown endpoint.", "code": "UNKNOWN_ENDPOINT" } for any unlisted route or HTTP method (including DELETE /api/admin/employees/:employeeId, POST /api/admin/audit-logs, POST /api/admin/devices, etc.).
+C. Exact Endpoint Specifications & Request/Response Examples
+C.1 Health & Readiness Endpoints
+GET /
+Auth: None.
+200 OK: { "service": "agritrack-central-backend", "status": "ok", "version": "1.0.0", "timestamp": "2026-12-05T12:00:00.000Z" }
+GET /health/live, GET /api/health/live
+Auth: None. Does not query PostgreSQL.
+200 OK: { "status": "ok", "timestamp": "2026-12-05T12:00:00.000Z" }
+GET /health, GET /api/health, GET /health/ready, GET /api/health/ready
+Auth: None. Executes SELECT 1 with 3,000ms timeout.
+200 OK: { "status": "ok", "database": "connected", "timestamp": "2026-12-05T12:00:00.000Z" }
+503 Service Unavailable: { "status": "degraded", "database": "disconnected", "error": "Database is unavailable.", "code": "INTERNAL_ERROR", "timestamp": "2026-12-05T12:00:00.000Z" }
+C.2 POST /api/admin/auth/login
+Auth / Roles: Unauthenticated.
+Rate Limits: 30 requests / 15 min per IP (admin-login-ip:<ip>), 10 requests / 15 min per (ip, lower(email)) (admin-login-acct:<ip>:<email>).
+Request Body (application/json):
+email: string, trimmed, valid email, max 254 chars (required)
+password: string, min 1, max 256 chars (required)
+Side Effects: Creates admin_auth_sessions row, sets Set-Cookie: agritrack_admin_session=..., updates admin_accounts.last_login_at, inserts ADMIN_LOGIN audit log.
+Response (200 OK):
+JSON
+{
+  "authenticated": true,
+  "token": "<opaque-token-string>",
+  "expiresAt": "2026-12-06T00:00:00.000Z",
+  "admin": {
+    "id": "uuid",
+    "email": "admin@agritrack.local",
+    "fullName": "Primary Admin",
+    "role": "super_admin"
+  }
+}
+Possible Errors: 400 INVALID_REQUEST, 401 INVALID_CREDENTIALS, 403 FORBIDDEN (disabled admin account), 429 RATE_LIMITED.
+C.3 GET /api/admin/auth/status
+Auth / Roles: Optional (checks Authorization: Bearer first, then cookie agritrack_admin_session). Does not fail with 401 if unauthenticated. (CSRF origin check is skipped for GET.)
+Response (200 OK, unauthenticated / invalid / expired / revoked / disabled):
+JSON
+{
+  "authenticated": false,
+  "admin": null
+}
+Response (200 OK, authenticated):
+JSON
+{
+  "authenticated": true,
+  "expiresAt": "2026-12-06T00:00:00.000Z",
+  "admin": {
+    "id": "uuid",
+    "email": "admin@agritrack.local",
+    "fullName": "Primary Admin",
+    "role": "super_admin"
+  }
+}
+Possible Errors: 500 INTERNAL_ERROR.
+C.4 POST /api/admin/auth/logout
+Auth / Roles: Optional, but if cookie auth is used (authSource === 'cookie'), CSRF Origin/Referer/Sec-Fetch checks apply and can reject with 403 FORBIDDEN before logout executes.
+Request Body: None required.
+Side Effects: If a valid session was resolved, sets revoked_at = NOW() in admin_auth_sessions and logs ADMIN_LOGOUT. Always appends Set-Cookie: agritrack_admin_session=; Path=/; Max-Age=0; ....
+Response (200 OK):
+JSON
+{
+  "loggedOut": true
+}
+Possible Errors: 403 FORBIDDEN (cookie CSRF mismatch).
+C.5 GET /api/admin/overview
+Auth / Roles: Required (super_admin, admin, viewer).
+Query Params: None.
+Response (200 OK):
+JSON
+{
+  "employees": {
+    "total": 12,
+    "active": 10,
+    "inactive": 1,
+    "suspended": 1
+  },
+  "sessions": {
+    "total": 45,
+    "active": 3,
+    "completed": 40,
+    "interrupted": 2
+  },
+  "records": {
+    "total": 15420,
+    "last24Hours": 840
+  },
+  "devices": {
+    "total": 14,
+    "active": 13,
+    "revoked": 1
+  },
+  "serverTime": "2026-12-05T12:00:00.000Z"
+}
+Note: records.last24Hours counts rows where server_received_at >= NOW() - 24h (not captured_at).
+Possible Errors: 401 AUTH_REQUIRED.
+C.6 GET /api/admin/employees
+Auth / Roles: Required (super_admin, admin, viewer).
+Query Params:
+page: integer >= 1, default 1
+limit: integer 1..100, default 20
+status: 'active' | 'inactive' | 'suspended' (optional)
+search: string max 120 chars (optional; ILIKE %search% on employee_code, full_name, full_name_en, department)
+Ordering: created_at DESC, employee_code ASC, id DESC.
+Response (200 OK):
+JSON
+{
+  "data": [
+    {
+      "id": "uuid",
+      "employeeCode": "EMP-1001",
+      "fullName": "أحمد محمد",
+      "fullNameEn": "Ahmed Mohamed",
+      "phone": "+249900000001",
+      "department": "North Sector",
+      "status": "active",
+      "createdAt": "2026-11-26T20:00:00.000Z",
+      "updatedAt": "2026-11-26T20:00:00.000Z"
+    }
+  ],
+  "total": 1,
+  "page": 1,
+  "limit": 20,
+  "totalPages": 1
+}
+totalPages is 0 when total === 0.
+Possible Errors: 400 INVALID_REQUEST, 401 AUTH_REQUIRED.
+C.7 POST /api/admin/employees
+Auth / Roles: Required (super_admin, admin). viewer receives 403 FORBIDDEN.
+Request Body:
+JSON
+{
+  "employeeCode": "EMP-1001",
+  "fullName": "أحمد محمد",
+  "fullNameEn": "Ahmed Mohamed",
+  "phone": "+249900000001",
+  "department": "North Sector",
+  "password": "FieldPass!2026",
+  "status": "active"
+}
+employeeCode: trimmed string 2..64 (required)
+fullName: trimmed string 1..160 (required)
+fullNameEn: trimmed string max 160 or null (optional)
+phone: trimmed string max 40 or null (optional)
+department: trimmed string max 120 or null (optional)
+password: string 8..256 (required; hashed with scrypt; never returned)
+status: 'active' | 'inactive' | 'suspended', default 'active'
+Side Effects: Inserts employee and records EMPLOYEE_CREATED audit log.
+Response (201 Created): Single serialized employee object (same shape as data[i] in GET /api/admin/employees).
+Possible Errors: 400 INVALID_REQUEST, 401 AUTH_REQUIRED, 403 FORBIDDEN, 409 EMPLOYEE_CODE_EXISTS.
+C.8 GET /api/admin/employees/:employeeId
+Auth / Roles: Required (super_admin, admin, viewer).
+Path Param :employeeId: Accepts either employee UUID (id::text) or employeeCode (employee_code).
+Ordering of nested devices: last_seen_at DESC NULLS LAST, created_at DESC, device_id ASC.
+Response (200 OK):
+JSON
+{
+  "id": "uuid",
+  "employeeCode": "EMP-1001",
+  "fullName": "أحمد محمد",
+  "fullNameEn": "Ahmed Mohamed",
+  "phone": "+249900000001",
+  "department": "North Sector",
+  "status": "active",
+  "createdAt": "2026-11-26T20:00:00.000Z",
+  "updatedAt": "2026-11-26T20:00:00.000Z",
+  "devices": [
+    {
+      "deviceId": "android-device-001",
+      "platform": "android",
+      "label": "Field Phone #1",
+      "status": "active",
+      "lastSeenAt": "2026-11-26T22:30:00.000Z"
+    }
+  ],
+  "summary": {
+    "totalSessions": 3,
+    "totalRecords": 240
+  }
+}
+Possible Errors: 400 INVALID_REQUEST, 401 AUTH_REQUIRED, 404 NOT_FOUND.
+C.9 PATCH /api/admin/employees/:employeeId
+Auth / Roles: Required (super_admin, admin). viewer receives 403 FORBIDDEN.
+Path Param :employeeId: Accepts either employee UUID or employeeCode.
+Request Body: At least one of:
+fullName: trimmed string 1..160
+fullNameEn: trimmed string max 160 or null
+phone: trimmed string max 40 or null
+department: trimmed string max 120 or null
+status: 'active' | 'inactive' | 'suspended'
+password: string 8..256
+Note: employeeCode is not updatable (unknown fields are stripped by Zod; sending { employeeCode: "..." } alone fails with 400 INVALID_REQUEST).
+Side Effects: If status becomes 'inactive' or 'suspended', OR password is provided, all non-revoked employee_auth_sessions for that employee are immediately revoked. Logs EMPLOYEE_UPDATED.
+Response (200 OK): Updated employee object (same shape as GET /api/admin/employees item).
+Possible Errors: 400 INVALID_REQUEST, 401 AUTH_REQUIRED, 403 FORBIDDEN, 404 NOT_FOUND.
+C.10 GET /api/admin/devices
+Auth / Roles: Required (super_admin, admin, viewer).
+Query Params:
+page: integer >= 1, default 1
+limit: integer 1..100, default 20
+status: 'active' | 'revoked' (optional)
+employeeId: trimmed string 1..128 (optional; matches assigned_employee_id::text OR e.employee_code)
+search: trimmed string max 128 (optional; ILIKE on device_id, label, e.employee_code, e.full_name)
+Ordering: d.last_seen_at DESC NULLS LAST, d.created_at DESC, d.device_id ASC.
+Response (200 OK):
+JSON
+{
+  "data": [
+    {
+      "deviceId": "p2-dev-big",
+      "platform": "android",
+      "label": "Tractor Unit Alpha",
+      "status": "active",
+      "assignedEmployeeId": "uuid",
+      "assignedEmployeeCode": "EMP-P2-BIG",
+      "assignedEmployeeName": "Pagination Field Worker",
+      "hasActiveSession": true,
+      "activeSessionsCount": 1,
+      "lastSeenAt": "2026-12-01T09:00:00.000Z",
+      "createdAt": "2026-12-01T08:59:00.000Z",
+      "updatedAt": "2026-12-01T09:05:00.000Z"
+    }
+  ],
+  "total": 1,
+  "page": 1,
+  "limit": 20,
+  "totalPages": 1
+}
+assignedEmployeeId, assignedEmployeeCode, assignedEmployeeName, label, and lastSeenAt are nullable (null).
+totalPages is 0 when total === 0.
+Possible Errors: 400 INVALID_REQUEST, 401 AUTH_REQUIRED.
+C.11 PATCH /api/admin/devices/:deviceId
+Auth / Roles: Required (super_admin, admin). viewer receives 403 FORBIDDEN.
+Path Param :deviceId: Exact devices.device_id (TEXT primary key).
+Request Body: At least one of:
+status: 'active' | 'revoked' (optional)
+label: trimmed string max 160 or null (optional)
+Note: Does not support changing assignedEmployeeId or platform.
+Active-Session Protection & Side Effects:
+Inside transaction: if status === 'revoked', queries tracking_sessions WHERE device_id = $1 AND status = 'active'. If an active session exists, aborts with 409 SESSION_CONFLICT and details: { "activeSessionId": "<id>" }.
+If status === 'revoked' succeeds (no active tracking session), revokes all active employee_auth_sessions on that device (revoked_reason = 'device_revoked').
+Logs DEVICE_REVOKED, DEVICE_REACTIVATED, or DEVICE_UPDATED in audit_logs.
+Response (200 OK): Single serialized device object (same structure as an item in GET /api/admin/devices, including truthful hasActiveSession & activeSessionsCount).
+Possible Errors: 400 INVALID_REQUEST, 401 AUTH_REQUIRED, 403 FORBIDDEN, 404 NOT_FOUND, 409 SESSION_CONFLICT.
+C.12 GET /api/admin/sessions
+Auth / Roles: Required (super_admin, admin, viewer).
+Query Params:
+page: integer >= 1, default 1
+limit: integer 1..100, default 20
+employeeId: string max 128 (optional; matches UUID OR employeeCode)
+deviceId: string max 128 (optional; exact ts.device_id)
+status: 'active' | 'completed' | 'interrupted' (optional)
+from: UTC ISO-8601 string with Z or ±HH:MM (optional; ts.started_at >= from)
+to: UTC ISO-8601 string with Z or ±HH:MM (optional; ts.started_at <= to; rejected with 400 if from > to)
+Ordering: ts.started_at DESC, ts.created_at DESC, ts.id DESC.
+Implementation Note: Counts recordsCount via a scoped WHERE session_id IN (...) GROUP BY session_id query covering only the sessions on the current page.
+Response (200 OK):
+JSON
+{
+  "data": [
+    {
+      "id": "sess-field-001",
+      "employeeId": "uuid",
+      "employeeCode": "EMP-1001",
+      "employeeName": "أحمد محمد",
+      "deviceId": "android-device-001",
+      "status": "completed",
+      "startedAt": "2026-11-26T22:00:00.000Z",
+      "endedAt": "2026-11-26T22:45:00.000Z",
+      "recordsCount": 6,
+      "createdAt": "2026-11-26T22:00:01.000Z",
+      "updatedAt": "2026-11-26T22:45:01.000Z"
+    }
+  ],
+  "total": 1,
+  "page": 1,
+  "limit": 20,
+  "totalPages": 1
+}
+Possible Errors: 400 INVALID_REQUEST, 401 AUTH_REQUIRED.
+C.13 GET /api/admin/sessions/:sessionId
+Auth / Roles: Required (super_admin, admin, viewer).
+Path Param :sessionId: Exact tracking_sessions.id.
+Query Params (GPS records pagination):
+page: integer >= 1, default 1
+limit: integer 1..1000, default 200
+Ordering of records: captured_at ASC, server_received_at ASC, record_id ASC.
+Critical Semantics:
+records contains ONLY the current page of GPS points (up to limit items, NOT all points in the session).
+recordsCount and total both equal the true total number of GPS records in the session across all pages (NOT records.length).
+totalPages is 0 when total === 0, otherwise Math.ceil(total / limit).
+Response (200 OK):
+JSON
+{
+  "id": "sess-p2-big",
+  "employeeId": "uuid",
+  "employeeCode": "EMP-P2-BIG",
+  "employeeName": "Pagination Field Worker",
+  "deviceId": "p2-dev-big",
+  "status": "completed",
+  "startedAt": "2026-12-01T09:00:00.000Z",
+  "endedAt": "2026-12-01T10:00:00.000Z",
+  "recordsCount": 1050,
+  "createdAt": "2026-12-01T09:00:00.000Z",
+  "updatedAt": "2026-12-01T10:00:00.000Z",
+  "page": 1,
+  "limit": 500,
+  "total": 1050,
+  "totalPages": 3,
+  "recordsPagination": {
+    "page": 1,
+    "limit": 500,
+    "total": 1050,
+    "totalPages": 3
+  },
+  "records": [
+    {
+      "id": "rec-p2-0000",
+      "latitude": 15.6,
+      "longitude": 32.6,
+      "accuracy": 4.0,
+      "provider": "fused",
+      "batteryPercent": 90,
+      "capturedAt": "2026-12-01T09:00:00.000Z",
+      "serverReceivedAt": "2026-12-01T09:30:00.000Z"
+    }
+  ]
+}
+Possible Errors: 400 INVALID_REQUEST, 401 AUTH_REQUIRED, 404 NOT_FOUND.
+C.14 GET /api/admin/records
+Auth / Roles: Required (super_admin, admin, viewer).
+Query Params:
+page: integer >= 1, default 1
+limit: integer 1..500, default 50
+employeeId: string max 128 (optional; UUID or employeeCode)
+sessionId: string max 128 (optional)
+deviceId: string max 128 (optional)
+from: UTC ISO-8601 string with Z or ±HH:MM (optional; gr.captured_at >= from)
+to: UTC ISO-8601 string with Z or ±HH:MM (optional; gr.captured_at <= to; rejected with 400 if from > to)
+Ordering: gr.captured_at DESC, gr.server_received_at DESC, gr.record_id DESC.
+Response (200 OK):
+JSON
+{
+  "data": [
+    {
+      "id": "rec-001",
+      "batchId": "batch-legacy-valid",
+      "sessionId": "sess-field-001",
+      "employeeId": "uuid",
+      "employeeCode": "EMP-1001",
+      "employeeName": "أحمد محمد",
+      "deviceId": "android-device-001",
+      "latitude": 15.5007,
+      "longitude": 32.5599,
+      "accuracy": 4.5,
+      "provider": "fused",
+      "batteryPercent": 84,
+      "capturedAt": "2026-11-26T22:30:00.000Z",
+      "capturedAtEpoch": 1795732200000,
+      "localDateStr": "2026-11-27",
+      "localHour": 1,
+      "localMinute": 30,
+      "localSecond": 0,
+      "serverReceivedAt": "2026-11-26T22:30:05.000Z"
+    }
+  ],
+  "total": 1,
+  "page": 1,
+  "limit": 50,
+  "totalPages": 1
+}
+Possible Errors: 400 INVALID_REQUEST, 401 AUTH_REQUIRED.
+C.15 GET /api/admin/records/export
+Auth / Roles: Required (super_admin, admin, viewer).
+Rate Limit: 20 requests / 5 min per adminId (admin-export:<adminId>).
+Query Params:
+format: 'csv' | 'json', default 'csv'
+limit: integer 1..10000, default 5000 (no page/offset parameter; hard cap 10,000 rows per export)
+employeeId, sessionId, deviceId, from, to: same validation as GET /api/admin/records.
+Ordering: gr.captured_at DESC, gr.server_received_at DESC, gr.record_id DESC.
+Side Effects: Inserts GPS_RECORDS_EXPORTED entry in audit_logs.
+Response (format=json, 200 OK):
+Headers: Content-Type: application/json; charset=utf-8, Content-Disposition: attachment; filename="agritrack-gps-records.json"
+Body: { "exportedAt": "2026-12-05T12:00:00.000Z", "count": 5, "data": [ /* same objects as GET /api/admin/records */ ] }
+Response (format=csv, 200 OK):
+Headers: Content-Type: text/csv; charset=utf-8, Content-Disposition: attachment; filename="agritrack-gps-records.csv"
+Header row (14 columns): id,sessionId,employeeId,employeeCode,employeeName,deviceId,latitude,longitude,accuracy,provider,batteryPercent,capturedAt,localDateStr,serverReceivedAt
+CSV Escaping Caveat: escapeCsvCell prefixes values matching /^[=+\-@\t\r]/ with a leading single quote ' to block spreadsheet formula injection. Negative coordinates (e.g., -15.5, -32.6) start with -, so they are serialized as '-15.5 in CSV exports!
+Possible Errors: 400 INVALID_REQUEST, 401 AUTH_REQUIRED, 429 RATE_LIMITED.
+C.16 GET /api/admin/audit-logs
+Auth / Roles: Required (super_admin, admin, viewer). Strictly read-only (no POST/PATCH/DELETE routes exist).
+Query Params:
+page: integer >= 1, default 1
+limit: integer 1..100, default 20
+action: trimmed string 1..128 (optional; UPPER(al.action) = UPPER(action))
+actorType: 'admin' | 'employee' | 'system' (optional)
+actorId: trimmed string 1..128 (optional; exact al.actor_id)
+adminId: trimmed string 1..128 (optional; actor_type = 'admin' AND matches actor_id OR case-insensitive admin_accounts.email)
+resourceType: trimmed string 1..128 (optional)
+resourceId: trimmed string 1..128 (optional)
+from: UTC ISO-8601 string with Z or ±HH:MM (optional; al.created_at >= from)
+to: UTC ISO-8601 string with Z or ±HH:MM (optional; al.created_at <= to; rejected with 400 if from > to)
+Ordering: al.created_at DESC, al.id DESC.
+Metadata Sanitization: Recursively strips any object keys matching /(password|secret|token|hash|cookie|authorization|credential)/i. Never exposes password hashes or session token hashes.
+Response (200 OK):
+JSON
+{
+  "data": [
+    {
+      "id": "uuid",
+      "actorType": "admin",
+      "actorId": "uuid",
+      "actorName": "Primary Admin",
+      "actorIdentifier": "admin@agritrack.local",
+      "action": "DEVICE_REVOKED",
+      "resourceType": "device",
+      "resourceId": "p2-dev-big",
+      "metadata": {
+        "deviceId": "p2-dev-big",
+        "assignedEmployeeId": "uuid",
+        "previousStatus": "active",
+        "newStatus": "revoked",
+        "updatedFields": ["status"]
+      },
+      "ipAddress": "::ffff:127.0.0.1",
+      "createdAt": "2026-12-01T10:02:00.000Z"
+    }
+  ],
+  "total": 1,
+  "page": 1,
+  "limit": 20,
+  "totalPages": 1
+}
+Possible Errors: 400 INVALID_REQUEST, 401 AUTH_REQUIRED.
+D. Authentication, Proxy, CORS, CSRF, and RBAC Rules
+D.1 Dual Authentication Mechanism & Precedence
+Backend checks Authorization: Bearer <token> first, then cookie agritrack_admin_session.
+Any token with 3 dot-separated segments (rawToken.split('.').length === 3, i.e., employee JWTs) is rejected immediately (null / 401 AUTH_REQUIRED).
+Validated against admin_auth_sessions JOIN admin_accounts requiring revoked_at IS NULL, expires_at > NOW(), and admin_accounts.status = 'active'.
+Admin session TTL defaults to 12 hours (ADMIN_SESSION_TTL_HOURS=12). There is no admin refresh endpoint; Dashboard must re-authenticate when expired.
+D.2 Cookie Security Attributes (COOKIE_SECURE)
+Set-Cookie on POST /api/admin/auth/login and POST /api/admin/auth/logout sets agritrack_admin_session:
+If COOKIE_SECURE=true, OR (COOKIE_SECURE=auto AND (NODE_ENV is 'production' or 'test', OR req.secure, OR X-Forwarded-Proto first value is 'https')):
+HttpOnly; Secure; SameSite=None; Partitioned
+Otherwise (COOKIE_SECURE=false, or COOKIE_SECURE=auto over plain HTTP in development):
+HttpOnly; SameSite=Lax
+D.3 CSRF Protection (isOriginAllowedForCookie)
+Applies only when authSource === 'cookie' AND HTTP method is not GET, HEAD, or OPTIONS (so it applies to POST /api/admin/employees, PATCH /api/admin/employees/:id, PATCH /api/admin/devices/:deviceId, and POST /api/admin/auth/logout when a cookie is sent without a Bearer token):
+If Origin header is present: URL(Origin).host === (X-Forwarded-Host || Host) OR URL(Origin).origin must be in CORS_ALLOWED_ORIGINS (default http://localhost:3000,http://localhost:5173). Otherwise 403 FORBIDDEN.
+Else if Referer header is present: same check on URL(Referer).
+Else if Sec-Fetch-Site === 'cross-site': 403 FORBIDDEN; if 'same-origin' or 'same-site': allowed.
+Else if Sec-Fetch-Mode is present OR User-Agent starts with Mozilla/: requires X-Requested-With header, else 403 FORBIDDEN.
+Else (server-to-server client omitting Origin, Referer, Sec-Fetch-*, and browser User-Agent): allowed.
+D.4 CORS Policy (src/backend/app.ts)
+Requests without an Origin header (server-to-server proxies, curl) are allowed.
+Requests with an Origin header must match CORS_ALLOWED_ORIGINS (exact origin string), else 403 FORBIDDEN.
+credentials: true.
+methods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'].
+allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-AgriTrack-Sync-Capabilities'].
+D.5 Express Proxy Guidance for Dashboard
+Recommended BFF Proxy Pattern: The Dashboard Express proxy can safely forward requests in either of two ways:
+Bearer Forwarding (Simplest): Store/read the opaque token on the Dashboard BFF (or extract from BFF session) and forward Authorization: Bearer <token> without forwarding browser cookies or browser Origin/Referer headers. This completely avoids cookie Secure/SameSite mismatches on HTTP local dev and bypasses cookie CSRF origin checks (since authSource === 'bearer').
+Cookie Passthrough: If forwarding the browser's Cookie: agritrack_admin_session=... header directly to Central Backend, the proxy must either strip/replace Origin/Referer and avoid forwarding a Mozilla/* User-Agent without X-Requested-With, or ensure the Dashboard's origin is added to Central Backend CORS_ALLOWED_ORIGINS (or X-Forwarded-Host matches). Also ensure COOKIE_SECURE=false if testing over plain HTTP in staging/local when NODE_ENV=production!
+Login Rate-Limit Proxy Caveat: POST /api/admin/auth/login limits to 30 requests / 15 min per req.ip, and Central Backend uses app.set('trust proxy', 1). If the Dashboard Express proxy sits in front of Backend, it should forward client X-Forwarded-For (if trusted topology has 1 hop) or note that a shared proxy IP shares the 30/15m IP bucket across all Dashboard logins.
+D.6 RBAC Matrix
+Role	Read (GET overview, employees, devices, sessions, records, export, audit-logs)	Mutate (POST/PATCH /employees, PATCH /devices/:deviceId)
+super_admin	Allowed	Allowed
+admin	Allowed	Allowed
+viewer	Allowed	Blocked (403 FORBIDDEN)
+E. Pagination and Filtering Rules
+Standard List Envelope: { data: [...], total: number, page: number, limit: number, totalPages: number }.
+totalPages Behavior: Everywhere (employees, devices, sessions, session detail, records, audit logs), totalPages = total === 0 ? 0 : Math.ceil(total / limit).
+Limits:
+GET /api/admin/employees: limit 1..100 (default 20).
+GET /api/admin/devices: limit 1..100 (default 20).
+GET /api/admin/sessions: limit 1..100 (default 20).
+GET /api/admin/sessions/:sessionId: limit 1..1000 (default 200).
+GET /api/admin/records: limit 1..500 (default 50).
+GET /api/admin/records/export: limit 1..10000 (default 5000, no page).
+GET /api/admin/audit-logs: limit 1..100 (default 20).
+Timestamps (from, to): Must parse cleanly as Date AND end with explicit timezone designator (Z or ±HH:MM). Ambiguous local ISO strings without offset return 400 INVALID_REQUEST. If both from and to are present and from > to, returns 400 INVALID_REQUEST.
+Offset Pagination Drift Caveat: Because pagination uses LIMIT/OFFSET, concurrent row insertions or deletions while browsing active lists (records, audit-logs, sessions, employees, devices) can shift subsequent pages.
+F. Error Codes and Handling
+All errors return JSON: { "error": "<human-readable message>", "code": "<ERROR_CODE>", "details": <optional Zod/context object> }.
+Codes relevant to Dashboard endpoints:
+INVALID_REQUEST (400): Zod validation failure, empty identifier, invalid UTC ISO timestamp, from > to, or empty PATCH payload.
+AUTH_REQUIRED (401): Missing, invalid, expired, revoked, or JWT-shaped admin token.
+INVALID_CREDENTIALS (401): Wrong admin email or password on login.
+FORBIDDEN (403): viewer attempting mutation, disabled admin account on login, cookie CSRF origin mismatch, or disallowed CORS origin.
+NOT_FOUND (404): Employee, device, or tracking session not found.
+EMPLOYEE_CODE_EXISTS (409): Duplicate employeeCode on POST /api/admin/employees.
+SESSION_CONFLICT (409): PATCH /api/admin/devices/:deviceId attempting status: 'revoked' while device has an 'active' tracking session (details.activeSessionId).
+RATE_LIMITED (429): Triggered on admin login (>30/15m IP or >10/15m account) or export (>20/5m admin). Includes Retry-After and RateLimit-* headers.
+UNKNOWN_ENDPOINT (404): Unmatched route or unsupported HTTP method.
+INTERNAL_ERROR (500 or 503 on /health//ready): Unexpected DB/server failure (no stack trace or secrets leaked).
+G. Field Mapping Reference (Backend Actual Names vs Potential Dashboard Expectations)
+Concept	Actual Backend Field Name(s)	Available Where	Dashboard Mapping / Notes
+Employee PK (UUID)	id (employees list/detail); employeeId (sessions, records, export)	Employees, Sessions, Records	On GET /api/admin/employees, UUID is id, not employeeId.
+Employee Code	employeeCode (employees, sessions, records); assignedEmployeeCode (devices)	All resources	Lookups (:employeeId path param & employeeId filter) accept either UUID or employeeCode.
+Employee Names	fullName (string), fullNameEn (string | null)	Employees; employeeName on Sessions & Records; assignedEmployeeName on Devices	Sessions, Records, and Devices only return Arabic/primary fullName as employeeName/assignedEmployeeName (fullNameEn is omitted there).
+Department vs Region	department (string | null)	Employees only	region does NOT exist in DB or API. Map Dashboard region/sector UI to department or handle missing region.
+Device ID & Label	deviceId, label (string | null)	GET /api/admin/devices, PATCH /api/admin/devices/:deviceId, GET /api/admin/employees/:employeeId (devices[])	deviceLabel does NOT exist; actual field name is label. Sessions & Records include deviceId only (not label).
+Device Status & Session Guard	status ('active' | 'revoked'), hasActiveSession, activeSessionsCount	Devices API; devices[] in Employee detail (status only)	Check hasActiveSession in Dashboard UI before revoke action and handle 409 SESSION_CONFLICT.
+Session Status & Termination	status ('active' | 'completed' | 'interrupted'), startedAt, endedAt	Sessions & Session detail	terminationReason does NOT exist in DB or API. Only status (completed/interrupted) and endedAt exist.
+GPS Timestamp	capturedAt (UTC ISO string), capturedAtEpoch (number ms), serverReceivedAt (UTC ISO string)	GET /api/admin/records, GET /api/admin/records/export, GET /api/admin/sessions/:sessionId (capturedAt & serverReceivedAt only)	capturedAtIso does NOT exist in Admin responses (Android upload uses capturedAtIso; Admin responses emit capturedAt).
+GPS Accuracy	accuracy (number | null)	Session detail, Records, Export	accuracyMeters does NOT exist in Admin responses; actual field is accuracy.
+Session GPS Count vs Page Total	recordsCount, total, totalPages, recordsPagination	GET /api/admin/sessions (recordsCount only); GET /api/admin/sessions/:sessionId (all 4)	In session detail, recordsCount and total are always the total points in the session; records.length is only the current page.
+Audit Actor Identity	actorType, actorId, actorName, actorIdentifier	GET /api/admin/audit-logs	actorIdentifier resolves to email for admins, employeeCode for employees, or raw actorId for system.
+H. Known Incompatibilities and Unresolved Questions
+Missing employees.region: Database schema (migrations/001_initial_schema.sql) only defines department TEXT. If Dashboard expects a separate region column, it is currently unsupported unless Dashboard maps to department or a future migration adds region.
+Missing tracking_sessions.termination_reason: Database schema only has status IN ('active', 'completed', 'interrupted') and ended_at. Dashboard cannot display a textual terminationReason unless derived from status or added in a future schema migration.
+No Admin Session Force-Stop Endpoint: Dashboard cannot force-close an 'active' tracking session via API, and PATCH /api/admin/devices/:deviceId refuses revocation (409 SESSION_CONFLICT) while an active session exists. If an Android device is permanently lost mid-session, there is currently no Dashboard HTTP flow to mark that session 'interrupted' before revoking the device. (Needs product/Phase 3 decision.)
+No Admin Accounts Management Endpoints: Dashboard cannot list, create, disable, or change roles of admin_accounts over HTTP; accounts can only be seeded via CLI (src/backend/db/seed.ts).
+No Employee Deletion or Device Reassignment Endpoints: Employees can only be deactivated (status: 'inactive' | 'suspended') via PATCH /api/admin/employees/:employeeId, and devices cannot be reassigned or deleted via PATCH /api/admin/devices/:deviceId.
+CSV Formula-Injection Prefix on Negative Coordinates: GET /api/admin/records/export?format=csv prefixes values starting with - with ' ('-15.5). Any Dashboard or automated parser re-importing exported CSVs must strip a leading ' before parsing floats (not an issue for Sudan/East Africa positive coordinates, but affects negative lat/lng).
+Live PostgreSQL 15 Runtime Behavior & Dashboard Repo Expectations: UNKNOWN from backend-only inspection — what exact DTO shapes the isolated Dashboard workspace currently expects, and how Phase 2 queries behave under real PostgreSQL 15 execution in this environment (since only pg-mem ran locally).
+I. Exact Source File Paths Supporting Claims
+src/backend/app.ts — Express mounting, CORS (allowedHeaders, credentials, origin), 2MB JSON limit, trust proxy, /, /health*, /api/health*, error & 404 handlers.
+src/backend/config/env.ts — CORS_ALLOWED_ORIGINS, COOKIE_SECURE, ADMIN_SESSION_TTL_HOURS, EMPLOYEE_JWT_SECRET / ADMIN_SESSION_SECRET production checks.
+src/backend/middleware/auth.ts — ADMIN_COOKIE_NAME, requireAdminAuth, resolveAdminAuth, requireAdminRoles, isOriginAllowedForCookie CSRF checks, JWT rejection on admin routes.
+src/backend/middleware/rate-limit.ts — Bounded rate limiter headers (RateLimit-*, Retry-After) & 429 RATE_LIMITED.
+src/backend/routes/admin-auth.routes.ts — /api/admin/auth/login, /status, /logout, cookie SameSite/Secure/Partitioned logic, login rate limits.
+src/backend/routes/admin-overview.routes.ts — GET /api/admin/overview KPI queries and response schema.
+src/backend/routes/admin-employees.routes.ts — Employee Zod schemas, list pagination/tie-breakers, POST, GET /:employeeId (devices[], summary), PATCH /:employeeId auth-session revocation.
+src/backend/routes/admin-devices.routes.ts — GET /api/admin/devices, PATCH /api/admin/devices/:deviceId, 409 SESSION_CONFLICT active-session guard, employee_auth_sessions revocation, audit events.
+src/backend/routes/admin-sessions.routes.ts — GET /api/admin/sessions scoped recordsCount, GET /api/admin/sessions/:sessionId GPS pagination (page, limit, total, totalPages, recordsPagination, recordsCount).
+src/backend/routes/admin-records.routes.ts — GET /api/admin/records, GET /api/admin/records/export (10,000 limit, 20/5m rate limit, CSV escaping & columns).
+src/backend/routes/admin-audit-logs.routes.ts — GET /api/admin/audit-logs, filter schemas, sanitizeAuditMetadata, read-only exposure.
+src/backend/utils/errors.ts — ErrorCode union and formatErrorResponse JSON structure.
+src/backend/utils/time.ts — parseUtcIsoTimestamp strict Z / ±HH:MM check.
+src/backend/db/pool.ts — checkDatabaseConnection (SELECT 1, 3000ms timeout).
+src/backend/db/seed.ts — CLI-only super_admin seeding.
+migrations/001_initial_schema.sql — Authoritative columns/constraints for employees, devices, admin_accounts, tracking_sessions, gps_records, audit_logs.
+J. Backend Tests Covering Endpoints & Coverage Gaps
+All 20 integration tests in tests/backend.test.ts pass under npm test using pg-mem (real PostgreSQL 15 was not available in this container):
+Area	Covered By (tests/backend.test.ts)	Verified Behaviors	Coverage Gaps
+Health & Readiness	Tests 1, 14	/, /api/health, /health, /api/health/ready 200, 503 on DB failure, /api/health/live stays 200, no connection-string leak	timeoutMs cancellation under slow hung TCP socket not explicitly timed
+Admin Auth, Cookies, CSRF, Rate Limit	Tests 2, 12, 15, 16	Login (Bearer + cookie), status, logout revocation, COOKIE_SECURE=false/true, CSRF Origin/Referer/Sec-Fetch-Site/browser User-Agent, login 429	Disabled admin account (403) on login not explicitly tested; X-Forwarded-Host CSRF match path not explicitly tested
+Employees API & RBAC	Tests 3, 12	viewer blocked on POST (403), duplicate code (409), pagination, search, detail devices[], suspend revokes mobile tokens (403 EMPLOYEE_INACTIVE)	viewer blocked on PATCH /employees/:id and password reset revoking mobile tokens not separately asserted
+Overview KPIs	Test 8	Employee, session, record, device counts	records.last24Hours >24h window boundary not tested with old timestamps
+Sessions List & Detail Pagination	Tests 8, 19	Scoped recordsCount (0, 5, 1050), tie-breaking on equal started_at, 1,050 GPS records paged cleanly across limit=500 & limit=1000, totalPages=0 on empty	from/to filtering on GET /api/admin/sessions and invalid page/limit query 400s not explicitly asserted
+Records & Export	Tests 8, 16, 19	Pagination, employee filter, CSV/JSON export, tie-breakers on records and export, export rate limit 429, empty totalPages=0	Negative lat/lng CSV '-prefix escaping behavior and limit=10000 cap not tested
+Devices Management	Test 20	List with hasActiveSession, viewer 403 on PATCH, label update during active session, 409 SESSION_CONFLICT revoke guard, revoke after session stop + 403 DEVICE_REVOKED, reactivation, audit logs	PATCH with status: 'revoked' on non-existent device (404) and employeeId/status query filters on GET /devices not explicitly tested
+Audit Logs	Test 18	page/limit, non-overlapping pages, viewer 200 read & POST 404, filters (action, adminId UUID & email), from > to 400, metadata key redaction, totalPages=0	resourceType/resourceId tested in Test 20; actorType filter and PostgreSQL 15 live execution unverified
+Explicit Final Verification Statements
+Complete Endpoint Coverage: YES — this document covers every implemented Dashboard-facing and health/readiness endpoint currently mounted in src/backend/app.ts after Phase 2.
+Unverified Details: (a) Runtime behavior against a real PostgreSQL 15 server (tests ran on pg-mem only because PostgreSQL is not installed in this container); (b) the exact DTOs, routes, and assumptions inside the external Admin Dashboard repository (which is outside this isolated workspace); and (c) the untested edge cases listed in Section J's Coverage Gaps column.
+Any Code or Database Files Modified: NO — strict READ-ONLY inspection was maintained; zero source files, tests, configurations, SQL migrations, or files on disk were created, modified, or deleted during this task.
